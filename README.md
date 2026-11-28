@@ -19,6 +19,21 @@ A small TUI tool to browse and edit Kubernetes secrets without YAML or base64.
 
 ## Installation
 
+### Void Linux
+
+Add the [XBPS repository](https://void.g4s8.wtf/index.html) by adding this line to
+`/etc/xbps.d/10-g4s8.conf`:
+
+```conf
+repository=https://void.g4s8.wtf/repo2
+```
+
+Then run as root to install `secctl`:
+
+```sh
+sudo xbps-install -S bulkcat
+```
+
 ### Download pre-built binaries
 Download the latest release from [GitHub Releases](https://github.com/g4s8/secctl/releases):
 
