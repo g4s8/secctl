@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -66,8 +68,49 @@ func (t *TmpFile) OpenEditor(editor interface{ Open(filePath string) error }) er
 }
 
 func (t *TmpFile) Close() error {
+	var errs []error
+	if err := t.shred(3); err != nil {
+		errs = append(errs, fmt.Errorf("shred temp file %s: %w", t.path, err))
+	}
 	if err := os.Remove(t.path); err != nil {
-		return fmt.Errorf("error removing temp file: %w", err)
+		errs = append(errs, fmt.Errorf("error removing temp file %s: %w", t.path, err))
+	}
+	return errors.Join(errs...)
+}
+
+func (t *TmpFile) shred(iterations int) (err error) {
+	f, err := os.OpenFile(t.path, os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("open temp file: %w", err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close temp file: %w", closeErr))
+		}
+	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat temp file: %w", err)
+	}
+	return overwriteFile(f, info.Size(), iterations)
+}
+
+func overwriteFile(f interface {
+	io.WriteSeeker
+	Sync() error
+}, size int64, iterations int,
+) error {
+	for range iterations {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("seek temp file: %w", err)
+		}
+		if _, err := io.CopyN(f, rand.Reader, size); err != nil {
+			return fmt.Errorf("overwrite temp file: %w", err)
+		}
+		if err := f.Sync(); err != nil {
+			return fmt.Errorf("sync temp file data: %w", err)
+		}
 	}
 	return nil
 }
