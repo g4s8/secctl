@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -129,6 +134,123 @@ func TestTmpFileCloseMultipleTimes(t *testing.T) {
 	if err == nil {
 		t.Error("expected error on second close, got nil")
 	}
+}
+
+func TestTmpFileShred(t *testing.T) {
+	for _, size := range []int{0, 1, 4095, 4096, 4097, 8192, 8193} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "secret")
+			original := bytes.Repeat([]byte{0xa5}, size)
+			if err := os.WriteFile(p, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tmp := &TmpFile{path: p}
+			if err := tmp.shred(3); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != size {
+				t.Fatalf("file size = %d, want %d", len(got), size)
+			}
+			// Use larger files for this check to avoid accidental equality
+			// being reasonably likely for a single random byte.
+			if size > 1 && bytes.Equal(got, original) {
+				t.Fatal("file contents were not overwritten")
+			}
+		})
+	}
+}
+
+func TestOverwriteFileThreePasses(t *testing.T) {
+	for _, size := range []int64{0, 1, 4095, 4096, 4097, 8192, 8193, 65537} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			var f overwriteRecorder
+			if err := overwriteFile(&f, size, 3); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.passes) != 3 || f.syncs != 3 {
+				t.Fatalf("got %d passes and %d syncs, want 3 each", len(f.passes), f.syncs)
+			}
+			for i, data := range f.passes {
+				if int64(len(data)) != size {
+					t.Errorf("pass %d wrote %d bytes, want %d", i, len(data), size)
+				}
+				if size > 1 && i > 0 && bytes.Equal(data, f.passes[i-1]) {
+					t.Errorf("pass %d reused previous pass data", i)
+				}
+			}
+		})
+	}
+}
+
+func TestOverwriteFileErrors(t *testing.T) {
+	wantErr := errors.New("injected failure")
+	for _, tc := range []struct {
+		name string
+		file overwriteRecorder
+		want error
+	}{
+		{name: "seek", file: overwriteRecorder{seekErr: wantErr}, want: wantErr},
+		{name: "write", file: overwriteRecorder{writeErr: wantErr}, want: wantErr},
+		{name: "sync", file: overwriteRecorder{syncErr: wantErr}, want: wantErr},
+		{name: "short write", file: overwriteRecorder{shortWrite: true}, want: io.ErrShortWrite},
+		{name: "zero write", file: overwriteRecorder{zeroWrite: true}, want: io.ErrShortWrite},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := overwriteFile(&tc.file, 8193, 3); !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+			if len(tc.file.passes) > 1 {
+				t.Fatal("started another pass after failure")
+			}
+		})
+	}
+}
+
+// overwriteRecorder records each pass and requires the previous pass to be
+// synced before seeking back to the start.
+type overwriteRecorder struct {
+	passes     [][]byte
+	syncs      int
+	seekErr    error
+	writeErr   error
+	syncErr    error
+	shortWrite bool
+	zeroWrite  bool
+}
+
+func (f *overwriteRecorder) Seek(offset int64, whence int) (int64, error) {
+	if f.seekErr != nil {
+		return 0, f.seekErr
+	}
+	if offset != 0 || whence != io.SeekStart || f.syncs != len(f.passes) {
+		return 0, errors.New("expected seek to start after syncing previous pass")
+	}
+	f.passes = append(f.passes, nil)
+	return 0, nil
+}
+
+func (f *overwriteRecorder) Write(p []byte) (int, error) {
+	if f.writeErr != nil {
+		return 0, f.writeErr
+	}
+	n := len(p)
+	if f.zeroWrite {
+		n = 0
+	} else if f.shortWrite {
+		n--
+	}
+	i := len(f.passes) - 1
+	f.passes[i] = append(f.passes[i], p[:n]...)
+	return n, nil
+}
+
+func (f *overwriteRecorder) Sync() error {
+	f.syncs++
+	return f.syncErr
 }
 
 func TestTmpFileOpenEditor(t *testing.T) {
